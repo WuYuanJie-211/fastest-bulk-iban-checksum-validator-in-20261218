@@ -20,7 +20,6 @@
 // buffer, eleven bytes per line at most.
 
 import { readdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
-import { join } from 'node:path';
 
 const IN_DIR = process.env.MAKEFUN_INPUT_DIR || '/input';
 const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || '/output';
@@ -39,14 +38,11 @@ for (let b = 97; b <= 122; b++) { MUL[b] = 100; DV[b] = b - 87; UP[b] = b - 32; 
 function solve(buf) {
   const len = buf.length;
 
-  // One answer per line: every LF ends a line, and a final line without
-  // its LF still counts.
-  let lines = 0;
-  let p = -1;
-  while ((p = buf.indexOf(10, p + 1)) !== -1) lines++;
-  if (len > 0 && buf[len - 1] !== 10) lines++;
-
-  const out = Buffer.allocUnsafe(lines * 11);
+  // The output buffer is sized by the input length instead of a
+  // line-counting pre-pass: every line occupies at least one input
+  // byte, so (len + 1) * 11 always covers eleven answer bytes per
+  // line, and the untouched tail costs no page faults.
+  const out = Buffer.allocUnsafe((len + 1) * 11);
   let o = 0;
   let i = 0;
 
@@ -74,16 +70,17 @@ function solve(buf) {
         // A UTF-8 byte: continuation bytes belong to the current
         // character; a lead byte starts a non-ASCII character, which is
         // never a leading ASCII letter and never matches the pattern.
+        // The answer is settled the moment a lead byte appears (the
+        // pattern is broken and c0/c1 can no longer change), so skip
+        // straight to the next line feed.
         if ((b & 0xc0) !== 0x80) {
           if (n === 0) c0 = -2;
           else if (n === 1) c1 = -2;
           bad = true;
           n++;
-          if (c0 === -2) {
-            const j = buf.indexOf(10, i);
-            i = j === -1 ? len : j + 1;
-            break;
-          }
+          const j = buf.indexOf(10, i);
+          i = j === -1 ? len : j + 1;
+          break;
         }
         continue;
       }
@@ -113,9 +110,11 @@ function solve(buf) {
         bad = true;
       }
 
-      // Once the answer is settled (XX, a broken pattern, or more than
-      // 34 characters) the rest of the line cannot change it.
-      if (c0 === -2 || (n >= 2 && (bad || n > 34))) {
+      // Once the answer is settled (a broken pattern or more than 34
+      // characters) the rest of the line cannot change it. `bad` is
+      // already set whenever c0/c1 turn -2, so no separate XX check
+      // is needed here.
+      if (bad || n > 34) {
         const j = buf.indexOf(10, i);
         i = j === -1 ? len : j + 1;
         break;
@@ -164,8 +163,8 @@ if (names.length === 0) {
   process.stdout.write(solve(readFileSync(0)));
 } else {
   for (const name of names) {
-    const answer = solve(readFileSync(join(IN_DIR, name)));
-    const outPath = join(OUT_DIR, name.slice(0, -3) + '.out');
+    const answer = solve(readFileSync(IN_DIR + '/' + name));
+    const outPath = OUT_DIR + '/' + name.slice(0, -3) + '.out';
     writeFileSync(outPath, answer);
     try { chmodSync(outPath, 0o644); } catch { /* already readable */ }
   }
