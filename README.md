@@ -21,20 +21,22 @@ for least CPU time on make.fun's Node 22 grader.
 
 ## How it runs fast
 
-- One pass over the raw input bytes; spaces are skipped, and three
-  256-entry tables classify each byte (digit, letter, or other), give
-  its decimal contribution, and fold `a`–`z` to `A`–`Z`, so no line is
-  ever materialised as a string and the hot loop runs without range
+- One pass over the raw input bytes, a line at a time: a native
+  `indexOf` finds each line end, so the inner loop never tests for
+  the line feed and a settled line is left behind by breaking out.
+  Spaces are skipped, and one 256-entry table packs each byte's
+  class and decimal contribution (640 + digit, 6400 + letter value)
+  while a second folds `a`–`z` to `A`–`Z`, so no line is ever
+  materialised as a string and the hot loop runs without range
   checks.
+- The first four characters (two letters, two digits) are read
+  unrolled and held as plain values, folded in at the end of the
+  line; the body then runs without position branches, taking two
+  digits at a time when they stand together.
 - The mod-97 accumulation runs on the rearranged order directly: the
   running value grows digit by digit (×10 per digit, ×100 per letter) and
-  is reduced mod 97 only past 1e13, keeping every intermediate an exact
+  is reduced mod 97 only past 8e13, keeping every intermediate an exact
   integer — no BigInt anywhere.
-- The first four characters are held as (multiplier, value) pairs and
-  folded in at the end of the line.
-- A line whose answer is already settled (no leading letter pair, a
-  broken pattern, or more than 34 characters) skips to the next line
-  feed with a native `indexOf` scan.
 - Answers go into a single preallocated buffer, at most 11 bytes a line.
 
 ## Run

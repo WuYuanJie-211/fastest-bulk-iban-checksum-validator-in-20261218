@@ -6,34 +6,38 @@
 // than two leading ASCII letters once spaces are removed and letters are
 // upper-cased.
 //
-// The whole input is scanned once as raw bytes. Spaces are skipped, and
-// three 256-entry tables classify every byte (digit, letter, or other),
-// give the decimal value it contributes, and fold a-z to A-Z, so no
-// per-line string is ever built and the hot loop needs no range checks.
-// The ISO 13616 check runs on the rearranged number (characters from
-// position 4 on, then the first four) without BigInt: each digit extends
-// the running value by one decimal digit, each letter by two, and the
-// value is reduced mod 97 only when it grows past 1e13, which keeps every
-// intermediate an exact integer below 2^53. Lines already known to be
-// invalid (bad pattern, too long, no leading letter pair) skip straight
-// to the next line feed. Answers are written into one preallocated
-// buffer, eleven bytes per line at most.
+// The whole input is scanned once as raw bytes, one line at a time:
+// a native indexOf finds each line end, so the inner loop never tests
+// for the line feed and a line whose answer is settled is left behind
+// by breaking out of it. One 256-entry table packs every byte's
+// decimal multiplier and value (640 + digit, 6400 + letter value, 0
+// for anything else) and a second folds a-z to A-Z, so no per-line
+// string is ever built and the hot loop needs no range checks. The
+// first four characters are read unrolled (two letters, two digits);
+// the body then runs without position branches, taking two digits at
+// a time when they stand together. The ISO 13616 check runs on the
+// rearranged number (characters from position 4 on, then the first
+// four) without BigInt: each digit extends the running value by one
+// decimal digit, each letter by two, and the value is reduced mod 97
+// only when it grows past 8e13, which keeps every intermediate an
+// exact integer below 2^53. Answers are written into one
+// preallocated buffer, eleven bytes per line at most.
 
 import { readdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 
 const IN_DIR = process.env.MAKEFUN_INPUT_DIR || '/input';
 const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-// MUL[b]: 10 for a digit, 100 for a letter (either case), 0 otherwise.
-// DV[b]: the decimal value the byte contributes (a digit, or a letter
-// read as 10-35). UP[b]: the upper-case byte for a letter, else b.
-const MUL = new Int8Array(256);
-const DV = new Int8Array(256);
+// PACK[b]: 640 + the digit for 0-9, 6400 + the value (10-35) for a
+// letter of either case, 0 for anything else, so one lookup gives
+// both the class and the decimal contribution. UP[b]: the upper-case
+// byte for a letter, else b.
+const PACK = new Int32Array(256);
 const UP = new Uint8Array(256);
 for (let b = 0; b < 256; b++) UP[b] = b;
-for (let b = 48; b <= 57; b++) { MUL[b] = 10; DV[b] = b - 48; }
-for (let b = 65; b <= 90; b++) { MUL[b] = 100; DV[b] = b - 55; }
-for (let b = 97; b <= 122; b++) { MUL[b] = 100; DV[b] = b - 87; UP[b] = b - 32; }
+for (let b = 48; b <= 57; b++) PACK[b] = 640 + (b - 48);
+for (let b = 65; b <= 90; b++) PACK[b] = 6400 + (b - 55);
+for (let b = 97; b <= 122; b++) { PACK[b] = 6400 + (b - 87); UP[b] = b - 32; }
 
 function solve(buf) {
   const len = buf.length;
@@ -47,87 +51,98 @@ function solve(buf) {
   let i = 0;
 
   while (i < len) {
-    // Per-line state. n counts characters (spaces excluded); c0/c1 hold
-    // the first two characters as upper-case bytes, -1 while unseen and
-    // -2 when the character is not an ASCII letter. f0..f3 keep the
-    // decimal expansion of the first four characters as (multiplier,
-    // value) pairs so they can be folded in after the rest.
-    let n = 0;
+    // One native scan finds the line end, so the loops below run
+    // bounded by it and a settled line is left behind by breaking
+    // out. Per-line state: n counts characters (spaces excluded);
+    // c0/c1 hold the first two characters as upper-case bytes, -1
+    // while unseen and -2 when the character is not an ASCII
+    // letter; f0v..f3v keep the decimal values of the first four
+    // characters so they can be folded in after the rest.
+    let end = buf.indexOf(10, i);
+    if (end === -1) end = len;
     let c0 = -1;
     let c1 = -1;
     let bad = false;
     let rem = 0;
-    let f0m = 10, f0v = 0, f1m = 10, f1v = 0;
-    let f2m = 10, f2v = 0, f3m = 10, f3v = 0;
+    let f0v = 0, f1v = 0, f2v = 0, f3v = 0;
+    let n = 0;
+    let j = i;
 
-    while (i < len) {
-      const b = buf[i++];
-
-      if (b === 10) break; // LF: line complete
-      if (b === 32 || b === 13) continue; // spaces (and stray CRs) vanish
-
-      if (b >= 128) {
-        // A UTF-8 byte: continuation bytes belong to the current
-        // character; a lead byte starts a non-ASCII character, which is
-        // never a leading ASCII letter and never matches the pattern.
-        // The answer is settled the moment a lead byte appears (the
-        // pattern is broken and c0/c1 can no longer change), so skip
-        // straight to the next line feed.
-        if ((b & 0xc0) !== 0x80) {
-          if (n === 0) c0 = -2;
-          else if (n === 1) c1 = -2;
-          bad = true;
-          n++;
-          const j = buf.indexOf(10, i);
-          i = j === -1 ? len : j + 1;
-          break;
-        }
-        continue;
-      }
-
-      // The tables fold case ('{' is no letter and stays other) and
-      // hand back the byte's decimal contribution in one lookup each.
-      const m = MUL[b];
-      const pos = n;
-      n++;
-
-      if (pos === 0) {
-        if (m === 100) { c0 = UP[b]; f0m = 100; f0v = DV[b]; }
-        else { c0 = -2; bad = true; }
-      } else if (pos === 1) {
-        if (m === 100) { c1 = UP[b]; f1m = 100; f1v = DV[b]; }
-        else { c1 = -2; bad = true; }
-      } else if (pos === 2) {
-        if (m === 10) f2v = DV[b];
-        else bad = true;
-      } else if (pos === 3) {
-        if (m === 10) f3v = DV[b];
-        else bad = true;
-      } else if (m !== 0) {
-        rem = rem * m + DV[b];
-        if (rem >= 1e13) rem %= 97;
-      } else {
+    // The first four characters, unrolled: two letters then two
+    // digits, with spaces and stray CRs skipped between them. A
+    // UTF-8 continuation byte belongs to the current character and
+    // is skipped; a lead byte starts a non-ASCII character, which
+    // is never a leading ASCII letter and never matches the
+    // pattern, so the answer is settled the moment one appears.
+    for (; j < end && n < 4; j++) {
+      const b = buf[j];
+      if (b === 32 || b === 13) continue;
+      const pk = PACK[b];
+      if (pk === 0) {
+        if (b >= 128 && (b & 0xc0) === 0x80) continue;
+        if (n === 0) c0 = -2;
+        else if (n === 1) c1 = -2;
         bad = true;
-      }
-
-      // Once the answer is settled (a broken pattern or more than 34
-      // characters) the rest of the line cannot change it. `bad` is
-      // already set whenever c0/c1 turn -2, so no separate XX check
-      // is needed here.
-      if (bad || n > 34) {
-        const j = buf.indexOf(10, i);
-        i = j === -1 ? len : j + 1;
         break;
       }
+      if (n === 0) {
+        if (pk < 6400) { c0 = -2; bad = true; break; }
+        c0 = UP[b]; f0v = pk - 6400;
+      } else if (n === 1) {
+        if (pk < 6400) { c1 = -2; bad = true; break; }
+        c1 = UP[b]; f1v = pk - 6400;
+      } else if (n === 2) {
+        if (pk >= 6400) { bad = true; break; }
+        f2v = pk - 640;
+      } else {
+        if (pk >= 6400) { bad = true; break; }
+        f3v = pk - 640;
+      }
+      n++;
     }
 
+    if (!bad && n === 4) {
+      // The body: no position branches left, and two digits that
+      // stand together extend the running value in one step.
+      for (; j < end; j++) {
+        const b = buf[j];
+        const pk = PACK[b];
+        if (pk >= 640 && pk < 650) {
+          const pk2 = j + 1 < end ? PACK[buf[j + 1]] : 0;
+          if (pk2 >= 640 && pk2 < 650) {
+            rem = rem * 100 + (pk - 640) * 10 + (pk2 - 640);
+            n += 2;
+            j++;
+          } else {
+            rem = rem * 10 + (pk - 640);
+            n++;
+          }
+          if (rem >= 8e13) rem %= 97;
+          if (n > 34) { bad = true; break; }
+        } else if (pk >= 6400) {
+          rem = rem * 100 + (pk - 6400);
+          if (rem >= 8e13) rem %= 97;
+          n++;
+          if (n > 34) { bad = true; break; }
+        } else if (b === 32 || b === 13) {
+          continue;
+        } else if (b >= 128 && (b & 0xc0) === 0x80) {
+          continue;
+        } else {
+          bad = true;
+          break;
+        }
+      }
+    }
+    i = end + 1;
+
     let valid = false;
-    if (!bad && n >= 15 && n <= 34) {
+    if (!bad && n >= 15) {
       let r = rem % 97;
-      r = r * f0m + f0v;
-      r = r * f1m + f1v;
-      r = r * f2m + f2v;
-      r = r * f3m + f3v;
+      r = r * 100 + f0v;
+      r = r * 100 + f1v;
+      r = r * 10 + f2v;
+      r = r * 10 + f3v;
       valid = r % 97 === 1;
     }
 
